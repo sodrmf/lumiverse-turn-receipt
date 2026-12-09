@@ -141,6 +141,10 @@ async function measureInput(chatId, model, userId) {
 }
 spindle.onFrontendMessage(async (payload, userId, sessionId) => {
   const reply = (msg) => spindle.sendToFrontend(msg, userId, sessionId ? { frontendSessionId: sessionId } : undefined);
+  if (payload?.type === "ping") {
+    reply({ type: "pong" });
+    return;
+  }
   if (payload?.type === "start") {
     pending.set(payload.generationId, measureInput(payload.chatId, payload.model ?? null, userId));
     if (pending.size > 20) {
@@ -151,40 +155,45 @@ spindle.onFrontendMessage(async (payload, userId, sessionId) => {
     return;
   }
   if (payload?.type === "end") {
-    const input = await pending.get(payload.generationId) ?? {
-      inputTokens: null,
-      model: payload.model ?? null,
-      provider: null,
-      approximate: true
-    };
-    pending.delete(payload.generationId);
-    const model = payload.model ?? input.model;
-    const [out, reason, prices, fx] = await Promise.all([
-      countText(payload.content ?? "", model),
-      countText(payload.reasoning ?? "", model),
-      loadPrices(),
-      loadFx()
-    ]);
-    const price = findPrice(prices, model);
-    reply({
-      type: "receipt",
-      receipt: {
-        id: payload.messageId ?? payload.generationId,
-        generationId: payload.generationId,
-        messageId: payload.messageId ?? null,
-        chatId: payload.chatId,
-        stopped: !!payload.stopped,
-        model,
-        provider: input.provider,
-        inputTokens: input.inputTokens,
-        outputTokens: out.n,
-        reasoningTokens: reason.n,
-        approximate: input.approximate || out.approx,
-        price,
-        fx,
-        pricesLoaded: !!prices,
-        ts: Date.now()
-      }
-    });
+    try {
+      const input = await pending.get(payload.generationId) ?? {
+        inputTokens: null,
+        model: payload.model ?? null,
+        provider: null,
+        approximate: true
+      };
+      pending.delete(payload.generationId);
+      const model = payload.model ?? input.model;
+      const [out, reason, prices, fx] = await Promise.all([
+        countText(payload.content ?? "", model),
+        countText(payload.reasoning ?? "", model),
+        loadPrices(),
+        loadFx()
+      ]);
+      const price = findPrice(prices, model);
+      reply({
+        type: "receipt",
+        receipt: {
+          id: payload.messageId ?? payload.generationId,
+          generationId: payload.generationId,
+          messageId: payload.messageId ?? null,
+          chatId: payload.chatId,
+          stopped: !!payload.stopped,
+          model,
+          provider: input.provider,
+          inputTokens: input.inputTokens,
+          outputTokens: out.n,
+          reasoningTokens: reason.n,
+          approximate: input.approximate || out.approx,
+          price,
+          fx,
+          pricesLoaded: !!prices,
+          ts: Date.now()
+        }
+      });
+    } catch (e) {
+      spindle.log?.warn?.("[turn_receipt] end failed: " + e);
+      reply({ type: "error", message: String(e?.message ?? e) });
+    }
   }
 });

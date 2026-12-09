@@ -61,8 +61,22 @@ function setup(ctx) {
   let receipts = readJson(LS_R, {});
   const disposers = [];
   disposers.push(ctx.dom.addStyle(CSS));
+  const diag = { started: 0, ended: 0, stopped: 0, receipts: 0, backend: false, chips: 0, errors: [] };
+  const note = (e) => {
+    diag.errors.push(String(e?.message ?? e));
+    if (diag.errors.length > 4)
+      diag.errors.shift();
+  };
+  function safeOn(name, cb) {
+    try {
+      disposers.push(ctx.events.on(name, cb));
+    } catch (e) {
+      note(`${name} 구독 실패: ${e?.message ?? e}`);
+    }
+  }
   const runs = new Map;
-  disposers.push(ctx.events.on("GENERATION_STARTED", (p) => {
+  safeOn("GENERATION_STARTED", (p) => {
+    diag.started++;
     if (!p?.generationId)
       return;
     runs.set(p.generationId, {
@@ -71,15 +85,19 @@ function setup(ctx) {
       target: p.targetMessageId ?? null,
       reasoning: ""
     });
-    ctx.sendToBackend({ type: "start", generationId: p.generationId, chatId: p.chatId, model: p.model ?? null });
-  }));
-  disposers.push(ctx.events.on("STREAM_TOKEN_RECEIVED", (p) => {
+    try {
+      ctx.sendToBackend({ type: "start", generationId: p.generationId, chatId: p.chatId, model: p.model ?? null });
+    } catch (e) {
+      note(e);
+    }
+  });
+  safeOn("STREAM_TOKEN_RECEIVED", (p) => {
     if (p?.type !== "reasoning")
       return;
     const run = runs.get(p.generationId);
     if (run && typeof p.token === "string")
       run.reasoning += p.token;
-  }));
+  });
   function finish(p, stopped) {
     const run = runs.get(p?.generationId);
     if (!run || p?.error) {
@@ -87,33 +105,55 @@ function setup(ctx) {
       return;
     }
     runs.delete(p.generationId);
-    ctx.sendToBackend({
-      type: "end",
-      generationId: p.generationId,
-      chatId: p.chatId ?? run.chatId,
-      messageId: p.messageId ?? run.target ?? null,
-      model: run.model,
-      content: p.content ?? "",
-      reasoning: run.reasoning,
-      stopped
-    });
-  }
-  disposers.push(ctx.events.on("GENERATION_ENDED", (p) => finish(p, false)));
-  disposers.push(ctx.events.on("GENERATION_STOPPED", (p) => finish(p, true)));
-  disposers.push(ctx.onBackendMessage((msg) => {
-    if (msg?.type !== "receipt")
-      return;
-    const r = msg.receipt;
-    receipts[r.id] = r;
-    const keys = Object.keys(receipts);
-    if (keys.length > MAX_RECEIPTS) {
-      keys.sort((a, b) => receipts[a].ts - receipts[b].ts);
-      for (const k of keys.slice(0, keys.length - MAX_RECEIPTS))
-        delete receipts[k];
+    if (stopped)
+      diag.stopped++;
+    else
+      diag.ended++;
+    try {
+      ctx.sendToBackend({
+        type: "end",
+        generationId: p.generationId,
+        chatId: p.chatId ?? run.chatId,
+        messageId: p.messageId ?? run.target ?? null,
+        model: run.model,
+        content: p.content ?? "",
+        reasoning: run.reasoning,
+        stopped
+      });
+    } catch (e) {
+      note(e);
     }
-    writeJson(LS_R, receipts);
-    syncChips();
-  }));
+  }
+  safeOn("GENERATION_ENDED", (p) => finish(p, false));
+  safeOn("GENERATION_STOPPED", (p) => finish(p, true));
+  try {
+    disposers.push(ctx.onBackendMessage((msg) => {
+      if (msg?.type === "pong") {
+        diag.backend = true;
+        return;
+      }
+      if (msg?.type === "error") {
+        note("백엔드: " + msg.message);
+        return;
+      }
+      if (msg?.type !== "receipt")
+        return;
+      diag.receipts++;
+      const r = msg.receipt;
+      receipts[r.id] = r;
+      const keys = Object.keys(receipts);
+      if (keys.length > MAX_RECEIPTS) {
+        keys.sort((a, b) => receipts[a].ts - receipts[b].ts);
+        for (const k of keys.slice(0, keys.length - MAX_RECEIPTS))
+          delete receipts[k];
+      }
+      writeJson(LS_R, receipts);
+      syncChips();
+    }));
+    ctx.sendToBackend({ type: "ping" });
+  } catch (e) {
+    note("백엔드 연결 실패: " + (e?.message ?? e));
+  }
   let modal = null;
   function el(tag, cls, text) {
     const e = document.createElement(tag);
@@ -127,6 +167,17 @@ function setup(ctx) {
     const r = el("div", "lvr-row");
     r.append(el("span", "lvr-k", k), el("span", "lvr-v" + (vcls ? " " + vcls : ""), v));
     return r;
+  }
+  function diagBox() {
+    const d = el("div", "lvr-hint");
+    const lines = [
+      `진단 · 백엔드 ${diag.backend ? "연결됨" : "응답 없음"} · 생성 시작 ${diag.started} / 종료 ${diag.ended + diag.stopped} · 영수증 ${diag.receipts} · 칩 ${diag.chips}`,
+      ...diag.errors.map((e) => "⚠ " + e)
+    ];
+    d.textContent = lines.join(`
+`);
+    d.style.whiteSpace = "pre-wrap";
+    return d;
   }
   function openReceipt(r) {
     try {
@@ -179,6 +230,7 @@ function setup(ctx) {
         field("출력 단가 ($/100만)", settings.manualOut, (v) => {
           settings = { ...settings, manualOut: v };
         }, "자동");
+        set.appendChild(diagBox());
         set.appendChild(el("div", "lvr-hint", "단가를 비워 두면 나노지피티 모델 목록의 단가를 자동으로 씁니다. 목록에 없는 모델이면 직접 넣어 주세요. 값을 바꾸면 이미 쌓인 영수증에도 적용돼요."));
         wrap.appendChild(set);
         root.appendChild(wrap);
@@ -186,6 +238,7 @@ function setup(ctx) {
       }
       if (!r) {
         wrap.appendChild(el("div", "lvr-empty", "아직 기록된 영수증이 없어요. 응답을 한 번 받아 보세요."));
+        wrap.appendChild(diagBox());
         root.appendChild(wrap);
         return;
       }
@@ -257,7 +310,10 @@ function setup(ctx) {
       }
       try {
         wrappers.set(messageId, ctx.dom.inject(element, chipHtml(r)));
-      } catch {}
+        diag.chips++;
+      } catch (e) {
+        note("칩 삽입 실패: " + (e?.message ?? e));
+      }
     }
   }
   const timer = window.setInterval(syncChips, 2000);
