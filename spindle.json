@@ -1,11 +1,11 @@
 {
-  "version": "1.1.0",
+  "version": "1.2.0",
   "name": "턴 영수증",
   "identifier": "turn_receipt",
   "author": "sodrmf",
   "github": "https://github.com/sodrmf/lumiverse-turn-receipt",
   "homepage": "https://github.com/sodrmf/lumiverse-turn-receipt",
-  "description": "응답마다 영수증(토큰·달러·원화·환율). 나노지피티 API 키를 넣으면 실제 청구액으로 보여줍니다.",
+  "description": "응답마다 영수증(토큰·달러·원화·환율). 루미버스가 받은 실제 토큰 수로 계산합니다.",
   "permissions": [
     "generation",
     "cors_proxy"

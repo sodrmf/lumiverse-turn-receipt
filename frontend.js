@@ -18,17 +18,21 @@ function writeJson(key, v) {
 }
 var fmt = (n) => Math.round(n).toLocaleString("ko-KR");
 function cost(r, s) {
-  if (r.exact) {
-    const usd = r.exact.costUsd;
-    return { usd, krw: r.fx ? usd * r.fx.rate : null, exact: true };
+  const ex = r.exact;
+  if (ex?.billed && typeof ex.costUsd === "number") {
+    return { usd: ex.costUsd, krw: r.fx ? ex.costUsd * r.fx.rate : null, exact: true };
   }
   const pin = s.manualIn != null ? s.manualIn / 1e6 : r.price?.prompt;
   const pout = s.manualOut != null ? s.manualOut / 1e6 : r.price?.completion;
   if (pin == null || pout == null)
-    return { usd: null, krw: null, exact: false };
-  const raw = (r.inputTokens ?? 0) * pin + (r.outputTokens + r.reasoningTokens) * pout;
+    return { usd: null, krw: null, exact: !!ex };
+  const inTok = ex ? ex.input : r.inputTokens ?? 0;
+  const outTok = ex ? ex.output : r.outputTokens + r.reasoningTokens;
+  const cached = Math.min(ex?.cached ?? 0, inTok);
+  const pcache = s.manualIn != null ? pin : r.price?.cacheRead ?? pin;
+  const raw = (inTok - cached) * pin + cached * pcache + outTok * pout;
   const usd = raw * (1 - s.discount / 100);
-  return { usd, krw: r.fx ? usd * r.fx.rate : null, exact: false };
+  return { usd, krw: r.fx ? usd * r.fx.rate : null, exact: !!ex };
 }
 function krwText(krw) {
   if (krw == null)
@@ -80,7 +84,7 @@ function setup(ctx) {
   let keyMsg = "";
   const disposers = [];
   disposers.push(ctx.dom.addStyle(CSS));
-  const diag = { started: 0, ended: 0, stopped: 0, receipts: 0, backend: false, chips: 0, errors: [] };
+  const diag = { started: 0, ended: 0, stopped: 0, receipts: 0, backend: false, chips: 0, errors: [], dbg: null };
   const note = (e) => {
     diag.errors.push(String(e?.message ?? e));
     if (diag.errors.length > 4)
@@ -160,6 +164,7 @@ function setup(ctx) {
       switch (msg?.type) {
         case "pong":
           diag.backend = true;
+          diag.dbg = msg.dbg ?? null;
           hasKey = !!msg.hasKey;
           return;
         case "error":
@@ -182,15 +187,25 @@ function setup(ctx) {
           return;
         }
         case "exact": {
+          if (msg.dbg)
+            diag.dbg = msg.dbg;
           const r = receipts[msg.id];
           if (!r)
             return;
-          if (msg.ok) {
-            r.exact = msg.usage;
+          if (msg.source === "breakdown") {
+            if (msg.ok) {
+              r.exact = { ...r.exact ?? {}, ...msg.usage, billed: r.exact?.billed ?? false };
+              r.exactState = "ok";
+            } else if (!r.exact) {
+              r.exactState = "failed";
+              r.failReason = msg.reason;
+            }
+          } else if (msg.ok) {
+            r.exact = { cached: r.exact?.cached, ...msg.usage, costUsd: msg.usage.costUsd, billed: true };
             r.exactState = "ok";
           } else {
-            r.exactState = "failed";
-            r.failReason = msg.reason;
+            r.apiNote = msg.reason;
+            if (r.exactState === "pending" && !r.exact) {}
           }
           persist();
           place();
@@ -222,8 +237,9 @@ function setup(ctx) {
     const d = el("div", "lvr-hint");
     d.textContent = [
       `진단 · 백엔드 ${diag.backend ? "연결됨" : "응답 없음"} · 생성 시작 ${diag.started} / 종료 ${diag.ended + diag.stopped} · 영수증 ${diag.receipts} · 칩 ${diag.chips}`,
+      diag.dbg ? `루미버스 사용량 이벤트 ${diag.dbg.events}회 수신 · ${diag.dbg.lastKeys || "-"} · 원본 ${diag.dbg.rawKeys || "-"}` : "",
       ...diag.errors.map((e) => "⚠ " + e)
-    ].join(`
+    ].filter(Boolean).join(`
 `);
     return d;
   }
@@ -240,8 +256,10 @@ function setup(ctx) {
       const wrap = el("div", "lvr-wrap");
       const cur = currentId ? receipts[currentId] ?? null : null;
       const top = el("div", "lvr-top");
-      if (cur?.exactState === "ok")
+      if (cur?.exact?.billed)
         top.appendChild(el("span", "lvr-badge ok", "실제 청구"));
+      else if (cur?.exactState === "ok")
+        top.appendChild(el("span", "lvr-badge ok", "실제 토큰 기준"));
       else if (settings.discount > 0)
         top.appendChild(el("span", "lvr-badge", `${settings.discount}% 할인 적용`));
       const gear = el("button", "lvr-gear", showSettings ? "✕" : "⚙");
@@ -254,7 +272,7 @@ function setup(ctx) {
       wrap.appendChild(top);
       if (showSettings) {
         const set = el("div", "lvr-set");
-        set.appendChild(el("div", "lvr-k", "나노지피티 API 키 (실제 청구액 확인용)"));
+        set.appendChild(el("div", "lvr-k", "나노지피티 API 키 (선택 · 실제 청구액까지 맞추고 싶을 때)"));
         const kr = el("div", "lvr-keyrow");
         const keyInput = document.createElement("input");
         keyInput.type = "password";
@@ -337,28 +355,32 @@ function setup(ctx) {
       wrap.appendChild(row("입력 토큰", inTok == null ? "—" : `${fmt(inTok)} 토큰`));
       wrap.appendChild(row("출력 토큰", `${fmt(outTok)} 토큰`));
       const reasoning = ex ? ex.reasoning : cur.reasoningTokens;
+      if (ex?.cached)
+        wrap.appendChild(row("캐시된 입력", `${fmt(ex.cached)} 토큰`));
       if (reasoning > 0)
-        wrap.appendChild(row("추론 토큰 (참고)", `${fmt(reasoning)} 토큰`));
+        wrap.appendChild(row("추론 토큰 (출력에 포함)", `${fmt(reasoning)} 토큰`));
       wrap.appendChild(el("div", "lvr-hr"));
       wrap.appendChild(row("달러 (USD)", c.usd == null ? "단가 없음" : `$${c.usd.toFixed(c.usd >= 0.01 ? 4 : 5)}`, "lvr-usd"));
       const krw = el("div", "lvr-krw");
       krw.append(el("span", "lvr-v", "원화 환산"), el("b", "", krwText(c.krw)));
       wrap.appendChild(krw);
       const foot = [];
-      if (cur.exactState === "ok")
+      if (cur.exact?.billed)
         foot.push("나노지피티가 집계한 실제 청구 기준이에요.");
+      else if (cur.exactState === "ok")
+        foot.push(`루미버스가 받은 실제 토큰 수 × 나노지피티 단가${(ex?.cached ?? 0) > 0 ? " (캐시 할인 반영)" : ""}${settings.discount > 0 ? ` · ${settings.discount}% 할인` : ""}`);
       else {
         if (c.usd == null)
           foot.push(cur.pricesLoaded ? "이 모델의 단가를 찾지 못했어요. ⚙에서 직접 입력할 수 있어요." : "단가 목록을 불러오지 못했어요.");
         else
           foot.push(`나노지피티 단가로 계산한 추정값이에요${settings.discount > 0 ? ` (${settings.discount}% 할인 적용)` : ""}.`);
         if (cur.exactState === "pending")
-          foot.push("실제 청구액을 확인하는 중이에요. (최대 1~2분)");
-        else if (cur.exactState === "failed")
-          foot.push(`실제 청구액 확인 실패: ${cur.failReason ?? ""}`);
+          foot.push("실제 사용량을 확인하는 중이에요… (잠시 후 자동으로 바뀌어요)");
         else
-          foot.push("⚙에서 나노지피티 API 키를 넣으면 실제 청구액으로 보여줘요.");
+          foot.push(`실제 사용량을 받지 못했어요: ${cur.failReason ?? ""}`);
       }
+      if (cur.apiNote && !cur.exact?.billed && hasKey)
+        foot.push(`청구액 확인: ${cur.apiNote}`);
       foot.push(cur.fx ? `실시간 환율 1$ = ${cur.fx.rate.toLocaleString("ko-KR", { maximumFractionDigits: 1 })}원` : "환율을 불러오지 못했어요.");
       if (cur.stopped)
         foot.push("중간에 멈춘 응답이에요.");

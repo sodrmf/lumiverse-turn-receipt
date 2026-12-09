@@ -46,6 +46,9 @@ var pending = new Map;
 var baselines = new Map;
 var queues = new Map;
 var calib = new Map;
+var reported = new Map;
+var dbg = { events: 0, lastKeys: "", rawKeys: "" };
+var userForDbg = null;
 var sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 var num = (v) => Number.isFinite(Number(v)) ? Number(v) : 0;
 var utcDay = (offset) => new Date(Date.now() + offset * 86400000).toISOString().slice(0, 10);
@@ -64,7 +67,8 @@ async function loadPrices() {
       const p = Number(m?.pricing?.prompt) / 1e6;
       const c = Number(m?.pricing?.completion) / 1e6;
       if (m?.id && Number.isFinite(p) && Number.isFinite(c) && p >= 0 && c >= 0) {
-        map.set(String(m.id).toLowerCase(), { prompt: p, completion: c });
+        const cr = Number(m?.pricing?.cacheReadInputPer1kTokens) / 1000;
+        map.set(String(m.id).toLowerCase(), { prompt: p, completion: c, ...Number.isFinite(cr) && cr >= 0 ? { cacheRead: cr } : {} });
       }
     }
     priceCache = { at: Date.now(), map };
@@ -205,14 +209,14 @@ function settle(userId, model, key, id, est, reply) {
       try {
         usage = await fetchUsage(key);
       } catch (e) {
-        reply({ type: "exact", id, ok: false, reason: String(e?.message ?? e) });
+        reply({ type: "exact", id, ok: false, source: "api", reason: String(e?.message ?? e) });
         return;
       }
       const cur = matchModel(usage, model)?.[1] ?? ZERO;
       const base = baselines.get(qk);
       if (!base) {
         baselines.set(qk, cur);
-        reply({ type: "exact", id, ok: false, reason: "\uAE30\uC900\uAC12\uC774 \uC5C6\uC5B4\uC11C \uC774\uBC88 \uD134\uC740 \uAC74\uB108\uB6F0\uC5C8\uC5B4\uC694. \uB2E4\uC74C \uD134\uBD80\uD130 \uC815\uD655\uD574\uC838\uC694." });
+        reply({ type: "exact", id, ok: false, source: "api", reason: "\uAE30\uC900\uAC12\uC774 \uC5C6\uC5B4\uC11C \uC774\uBC88 \uD134\uC740 \uAC74\uB108\uB6F0\uC5C8\uC5B4\uC694. \uB2E4\uC74C \uD134\uBD80\uD130 \uC815\uD655\uD574\uC838\uC694." });
         return;
       }
       const dReq = cur.requests - base.requests;
@@ -230,19 +234,73 @@ function settle(userId, model, key, id, est, reply) {
           inp: est.rawIn && u.input > 0 ? clamp(0.5 * prev.inp + 0.5 * (u.input / est.rawIn)) : prev.inp,
           out: est.rawOut > 0 && u.output > 0 ? clamp(0.5 * prev.out + 0.5 * (u.output / est.rawOut)) : prev.out
         });
-        reply({ type: "exact", id, ok: true, usage: u });
+        reply({ type: "exact", id, ok: true, source: "api", usage: u });
         return;
       }
       if (dReq > 1 || dReq < 0) {
         baselines.set(qk, cur);
-        reply({ type: "exact", id, ok: false, reason: "\uAC19\uC740 \uBAA8\uB378\uB85C \uB2E4\uB978 \uC694\uCCAD\uC774 \uAC19\uC774 \uC9D1\uACC4\uB3FC\uC11C \uC774\uBC88 \uD134\uB9CC \uB098\uB20C \uC218 \uC5C6\uC5C8\uC5B4\uC694." });
+        reply({ type: "exact", id, ok: false, source: "api", reason: "\uAC19\uC740 \uBAA8\uB378\uB85C \uB2E4\uB978 \uC694\uCCAD\uC774 \uAC19\uC774 \uC9D1\uACC4\uB3FC\uC11C \uC774\uBC88 \uD134\uB9CC \uB098\uB20C \uC218 \uC5C6\uC5C8\uC5B4\uC694." });
         return;
       }
     }
-    reply({ type: "exact", id, ok: false, reason: "\uB098\uB178\uC9C0\uD53C\uD2F0 \uC9D1\uACC4\uC5D0 \uC544\uC9C1 \uBC18\uC601\uB418\uC9C0 \uC54A\uC558\uC5B4\uC694." });
+    reply({ type: "exact", id, ok: false, source: "api", reason: "\uB098\uB178\uC9C0\uD53C\uD2F0 \uC9D1\uACC4\uC5D0 \uC544\uC9C1 \uBC18\uC601\uB418\uC9C0 \uC54A\uC558\uC5B4\uC694." });
   };
   const prev = queues.get(qk) ?? Promise.resolve();
   queues.set(qk, prev.then(run).catch((e) => spindle.log?.warn?.("[turn_receipt] settle failed: " + e)));
+}
+function registerBreakdown() {
+  let tries = 0;
+  const attempt = () => {
+    tries++;
+    try {
+      spindle.on("GENERATION_BREAKDOWN_READY", (payload, uid) => {
+        const b = payload?.breakdown;
+        if (!payload?.generationId || !b)
+          return;
+        dbg.events++;
+        dbg.lastKeys = Object.keys(b).join(",");
+        dbg.rawKeys = b.usage?.provider_raw && typeof b.usage.provider_raw === "object" ? Object.keys(b.usage.provider_raw).join(",") : "";
+        if (uid)
+          userForDbg = uid;
+        reported.set(payload.generationId, {
+          usage: b.usage ?? null,
+          model: b.model ?? null,
+          provider: b.provider ?? null,
+          ts: Date.now()
+        });
+        if (reported.size > 40) {
+          const first = reported.keys().next().value;
+          if (first !== undefined)
+            reported.delete(first);
+        }
+      });
+      return true;
+    } catch (e) {
+      if (tries < 10)
+        setTimeout(attempt, 3000);
+      else
+        spindle.log?.warn?.("[turn_receipt] breakdown subscribe failed: " + e);
+      return false;
+    }
+  };
+  attempt();
+}
+registerBreakdown();
+async function waitReported(generationId, ms) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    const r = reported.get(generationId);
+    if (r)
+      return r;
+    await sleep(250);
+  }
+  return reported.get(generationId) ?? null;
+}
+function pickNum(...vals) {
+  for (const v of vals)
+    if (typeof v === "number" && Number.isFinite(v))
+      return v;
+  return 0;
 }
 spindle.onFrontendMessage(async (payload, userId, sessionId) => {
   const reply = (msg) => spindle.sendToFrontend(msg, userId, sessionId ? { frontendSessionId: sessionId } : undefined);
@@ -251,7 +309,7 @@ spindle.onFrontendMessage(async (payload, userId, sessionId) => {
     try {
       has = await spindle.enclave.has(KEY_NAME, userId);
     } catch {}
-    reply({ type: "pong", hasKey: has });
+    reply({ type: "pong", hasKey: has, dbg });
     return;
   }
   if (payload?.type === "set_key") {
@@ -329,10 +387,34 @@ spindle.onFrontendMessage(async (payload, userId, sessionId) => {
           price,
           fx,
           pricesLoaded: !!prices,
-          exactState: key && model ? "pending" : "nokey",
+          exactState: "pending",
           ts: Date.now()
         }
       });
+      const rep = await waitReported(payload.generationId, 15000);
+      const u = rep?.usage;
+      if (u && (typeof u.prompt_tokens === "number" || typeof u.completion_tokens === "number")) {
+        const raw = u.provider_raw && typeof u.provider_raw === "object" ? u.provider_raw : {};
+        const cached = pickNum(raw?.prompt_tokens_details?.cached_tokens, raw?.cached_tokens, raw?.prompt_cache_hit_tokens, raw?.input_tokens_details?.cached_tokens, raw?.cache_read_input_tokens);
+        const reasoning = pickNum(raw?.completion_tokens_details?.reasoning_tokens, raw?.reasoning_tokens);
+        reply({
+          type: "exact",
+          id,
+          ok: true,
+          source: "breakdown",
+          dbg,
+          usage: {
+            input: pickNum(u.prompt_tokens),
+            output: pickNum(u.completion_tokens),
+            reasoning,
+            cached,
+            model: rep?.model ?? null,
+            provider: rep?.provider ?? null
+          }
+        });
+      } else {
+        reply({ type: "exact", id, ok: false, source: "breakdown", dbg, reason: "\uB8E8\uBBF8\uBC84\uC2A4\uAC00 \uC774\uBC88 \uC751\uB2F5\uC758 \uC2E4\uC81C \uC0AC\uC6A9\uB7C9\uC744 \uBCF4\uB0B4\uC8FC\uC9C0 \uC54A\uC558\uC5B4\uC694." });
+      }
       if (key && model)
         settle(userId, model, key, id, { rawIn, rawOut }, reply);
     } catch (e) {
