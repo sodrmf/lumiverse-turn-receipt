@@ -458,7 +458,19 @@ function setup(ctx) {
       const clip = sp ? sp.getBoundingClientRect() : { top: 0, bottom: window.innerHeight };
       const top = rect.bottom - CHIP_H - 12;
       const left = rect.left + 12;
-      const visible = rect.height > 0 && top >= clip.top + 2 && top + CHIP_H <= clip.bottom && left >= 0 && left < window.innerWidth - 80;
+      let visible = rect.height > 0 && top >= clip.top + 2 && top + CHIP_H <= clip.bottom && left >= 0 && left < window.innerWidth - 80;
+      if (visible) {
+        try {
+          const cy = top + CHIP_H / 2;
+          for (const cx of [left + 10, left + 50]) {
+            const hit = document.elementFromPoint(cx, cy);
+            if (hit && !element.contains(hit)) {
+              visible = false;
+              break;
+            }
+          }
+        } catch {}
+      }
       chip.style.display = visible ? "inline-flex" : "none";
       if (visible)
         chip.style.transform = `translate(${Math.round(left)}px,${Math.round(top)}px)`;
