@@ -1,0 +1,12 @@
+{
+  "version": "1.0.0",
+  "name": "턴 영수증",
+  "identifier": "turn_receipt",
+  "author": "YOUR_NAME",
+  "github": "https://github.com/YOUR_ID/lumiverse-turn-receipt",
+  "homepage": "https://github.com/YOUR_ID/lumiverse-turn-receipt",
+  "description": "응답이 끝날 때마다 토큰·달러·원화 영수증을 보여줍니다.",
+  "permissions": ["generation", "cors_proxy"],
+  "entry_backend": "dist/backend.js",
+  "entry_frontend": "dist/frontend.js"
+}
