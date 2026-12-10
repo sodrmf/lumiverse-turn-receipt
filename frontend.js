@@ -71,11 +71,9 @@ var CSS = `
 .lvr-btn{padding:8px 13px;border-radius:10px;border:1px solid color-mix(in srgb,currentColor 25%,transparent);
   background:color-mix(in srgb,currentColor 8%,transparent);color:inherit;font:inherit;font-weight:600;cursor:pointer}
 .lvr-hint{font-size:12px;opacity:.65;line-height:1.5;white-space:pre-wrap}
-.lvr-overlay{position:fixed;left:0;top:0;width:0;height:0;z-index:30;pointer-events:none}
-.lvr-chip{position:absolute;left:0;top:0;display:none;align-items:center;height:28px;padding:0 11px;border-radius:999px;font-size:12px;
-  border:1px solid color-mix(in srgb,currentColor 22%,transparent);background:color-mix(in srgb,Canvas 88%,currentColor 10%);
-  color:inherit;opacity:.88;cursor:pointer;pointer-events:auto;white-space:nowrap;-webkit-tap-highlight-color:transparent;
-  backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px)}
+.lvr-act{display:inline-flex;align-items:center;justify-content:center;flex:none;width:26px;height:26px;padding:0;border:0;border-radius:6px;background:transparent;color:inherit;opacity:.72;cursor:pointer;-webkit-tap-highlight-color:transparent}
+.lvr-act:hover{opacity:1}
+.lvr-act svg{width:13px;height:13px;display:block}
 `;
 function setup(ctx) {
   let settings = { ...DEFAULT_SETTINGS, ...readJson(LS_S, {}) };
@@ -236,7 +234,7 @@ function setup(ctx) {
   function diagBox() {
     const d = el("div", "lvr-hint");
     d.textContent = [
-      `진단 · 백엔드 ${diag.backend ? "연결됨" : "응답 없음"} · 생성 시작 ${diag.started} / 종료 ${diag.ended + diag.stopped} · 영수증 ${diag.receipts} · 칩 ${diag.chips}`,
+      `진단 · 백엔드 ${diag.backend ? "연결됨" : "응답 없음"} · 생성 시작 ${diag.started} / 종료 ${diag.ended + diag.stopped} · 영수증 ${diag.receipts} · 버튼 ${diag.chips}`,
       diag.dbg ? `루미버스 사용량 이벤트 ${diag.dbg.events}회 수신 · ${diag.dbg.lastKeys || "-"} · 원본 ${diag.dbg.rawKeys || "-"}` : "",
       ...diag.errors.map((e) => "⚠ " + e)
     ].filter(Boolean).join(`
@@ -405,101 +403,76 @@ function setup(ctx) {
         best = r;
     return best;
   }
-  const overlay = document.createElement("div");
-  overlay.className = "lvr-overlay";
-  document.body.appendChild(overlay);
-  disposers.push(() => overlay.remove());
-  const chips = new Map;
-  const scrollers = new WeakMap;
-  function scrollParent(e) {
-    if (scrollers.has(e))
-      return scrollers.get(e);
-    let p = e.parentElement;
-    while (p && p !== document.body) {
-      const oy = getComputedStyle(p).overflowY;
-      if ((oy === "auto" || oy === "scroll") && p.scrollHeight > p.clientHeight + 1)
-        break;
-      p = p.parentElement;
-    }
-    const res = p && p !== document.body ? p : null;
-    scrollers.set(e, res);
-    return res;
+  const RECEIPT_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 2v20l2-1 2 1 2-1 2 1 2-1 2 1 2-1 2 1V2l-2 1-2-1-2 1-2-1-2 1-2-1-2 1Z"/><path d="M16 8h-6a2 2 0 1 0 0 4h4a2 2 0 1 1 0 4H8"/><path d="M12 17.5v-11"/></svg>';
+  // 메시지 하단 버튼 줄(말풍선: BubbleActions, 미니멀: _actions_)을 찾는다.
+  // 편집 중에는 편집창에도 비슷한 이름의 줄이 있으므로, 연필 아이콘이 있는 줄만 인정한다.
+  function actionBar(element) {
+    const bar = element.querySelector('[data-component="BubbleActions"]') || element.querySelector('[class*="_actions_"]');
+    if (!bar || !bar.querySelector("svg.lucide-pencil"))
+      return null;
+    return bar;
   }
-  const CHIP_H = 28;
   function place() {
+    if (!Object.keys(receipts).length)
+      return;
     let els = [];
     try {
       els = ctx.dom.listMessageElements();
     } catch {
       return;
     }
-    overlay.style.visibility = modal && modal.root && modal.root.isConnected ? "hidden" : "visible";
-    const seen = new Set;
     for (const { messageId, element } of els) {
       const r = receipts[messageId];
       if (!r)
         continue;
-      seen.add(messageId);
-      let chip = chips.get(messageId);
-      if (!chip) {
-        chip = document.createElement("button");
-        chip.type = "button";
-        chip.className = "lvr-chip";
-        chip.addEventListener("click", () => openReceipt(receipts[messageId] ?? null));
-        overlay.appendChild(chip);
-        chips.set(messageId, chip);
+      const bar = actionBar(element);
+      if (!bar)
+        continue;
+      let btn = bar.querySelector("[data-lvr-act]");
+      if (!btn) {
+        btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "lvr-act";
+        btn.setAttribute("data-lvr-act", "");
+        btn.setAttribute("aria-label", "영수증");
+        btn.innerHTML = RECEIPT_SVG;
+        btn.addEventListener("click", (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          openReceipt(receipts[btn.getAttribute("data-lvr-id")] ?? null);
+        });
+        // 첫 번째 버튼과 두 번째 버튼 사이(복사 ↔ 편집)에 끼워 넣는다.
+        const kids = Array.from(bar.children).filter((k) => k.tagName === "BUTTON");
+        bar.insertBefore(btn, kids[1] ?? null);
         diag.chips++;
       }
-      const t = chipText(r, settings);
-      if (chip.textContent !== t)
-        chip.textContent = t;
-      const rect = element.getBoundingClientRect();
-      const sp = scrollParent(element);
-      const clip = sp ? sp.getBoundingClientRect() : { top: 0, bottom: window.innerHeight };
-      const top = rect.bottom - CHIP_H - 12;
-      const left = rect.left + 12;
-      let visible = rect.height > 0 && top >= clip.top + 2 && top + CHIP_H <= clip.bottom && left >= 0 && left < window.innerWidth - 80;
-      if (visible) {
-        try {
-          const cy = top + CHIP_H / 2;
-          for (const cx of [left + 10, left + 50]) {
-            const hit = document.elementFromPoint(cx, cy);
-            if (hit && !element.contains(hit)) {
-              visible = false;
-              break;
-            }
-          }
-        } catch {}
-      }
-      chip.style.display = visible ? "inline-flex" : "none";
-      if (visible)
-        chip.style.transform = `translate(${Math.round(left)}px,${Math.round(top)}px)`;
-    }
-    for (const [id, chip] of chips) {
-      if (!seen.has(id)) {
-        chip.remove();
-        chips.delete(id);
-      }
+      if (btn.getAttribute("data-lvr-id") !== messageId)
+        btn.setAttribute("data-lvr-id", messageId);
+      const tip = chipText(r, settings).replace("🧾 ", "영수증 · ");
+      if (btn.title !== tip)
+        btn.title = tip;
     }
   }
-  const timer = window.setInterval(() => {
-    if (!document.hidden)
-      place();
-  }, 160);
-  disposers.push(() => window.clearInterval(timer));
   let raf = 0;
-  const onScroll = () => {
-    if (!raf)
-      raf = requestAnimationFrame(() => {
-        raf = 0;
+  const schedule = () => {
+    if (raf)
+      return;
+    raf = requestAnimationFrame(() => {
+      raf = 0;
+      try {
         place();
-      });
+      } catch (e) {
+        note(e);
+      }
+    });
   };
-  window.addEventListener("scroll", onScroll, true);
-  window.addEventListener("resize", onScroll);
+  const mo = new MutationObserver(schedule);
+  mo.observe(document.body, { childList: true, subtree: true });
   disposers.push(() => {
-    window.removeEventListener("scroll", onScroll, true);
-    window.removeEventListener("resize", onScroll);
+    mo.disconnect();
+    if (raf)
+      cancelAnimationFrame(raf);
+    document.querySelectorAll("[data-lvr-act]").forEach((b) => b.remove());
   });
   setTimeout(place, 400);
   try {
