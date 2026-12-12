@@ -383,6 +383,8 @@ spindle.onFrontendMessage(async (payload, userId, sessionId) => {
           inputTokens: rawIn == null ? null : Math.round(rawIn * (useCalib ? c.inp : 1)),
           outputTokens: Math.round(rawOut * (useCalib ? c.out : 1)),
           reasoningTokens: reason.n,
+          outputChars: [...String(payload.content ?? "")].length,
+          outputCharsNoSpace: [...String(payload.content ?? "").replace(/\s+/g, "")].length,
           approximate: input.approximate || out.approx,
           price,
           fx,

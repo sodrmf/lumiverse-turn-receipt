@@ -352,6 +352,24 @@ function setup(ctx) {
       wrap.appendChild(row("모델", cur.model ?? "알 수 없음"));
       wrap.appendChild(row("입력 토큰", inTok == null ? "—" : `${fmt(inTok)} 토큰`));
       wrap.appendChild(row("출력 토큰", `${fmt(outTok)} 토큰`));
+      {
+        // 글자 수: 새 영수증은 저장된 값, 예전 영수증은 화면에 보이는 본문에서 센다
+        let chars = cur.outputChars, noSp = cur.outputCharsNoSpace;
+        if (chars == null) {
+          try {
+            const mid = cur.messageId ?? cur.id;
+            const m = mid && ctx.dom.findMessageElement(mid);
+            const body = m && m.querySelector('[data-component="MessageContent"]');
+            if (body) {
+              const t = body.textContent || "";
+              chars = [...t].length;
+              noSp = [...t.replace(/\s+/g, "")].length;
+            }
+          } catch {}
+        }
+        if (chars != null)
+          wrap.appendChild(row("출력 글자 수", `${fmt(chars)}자 (공백 제외 ${fmt(noSp ?? chars)}자)`));
+      }
       const reasoning = ex ? ex.reasoning : cur.reasoningTokens;
       if (ex?.cached)
         wrap.appendChild(row("캐시된 입력", `${fmt(ex.cached)} 토큰`));
@@ -449,8 +467,9 @@ function setup(ctx) {
       if (btn.getAttribute("data-lvr-id") !== messageId)
         btn.setAttribute("data-lvr-id", messageId);
       const tip = chipText(r, settings).replace("🧾 ", "영수증 · ");
-      if (btn.title !== tip)
-        btn.title = tip;
+      const tipFull = r.outputChars != null ? `${tip} · ${fmt(r.outputChars)}자` : tip;
+      if (btn.title !== tipFull)
+        btn.title = tipFull;
     }
   }
   let raf = 0;
